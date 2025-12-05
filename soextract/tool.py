@@ -1,86 +1,89 @@
 import logging
 from pathlib import Path
-from soextract.elf import ET_DYN, ELFCLASS32, ELFCLASS64, SHT_SYMTAB, SHT_DYNSYM, STT_FUNC, Elf32_Ehdr, Elf64_Ehdr, Elf32_Shdr, Elf64_Shdr
+from typing import List, NamedTuple, Set, Type
+from soextract.elf.constant import ET_DYN, ELFCLASS32, ELFCLASS64, SHN_UNDEF, SHT_SYMTAB, SHT_DYNSYM, STB_LOCAL, STT_FUNC
+from soextract.elf.struct import Elf32_Ehdr, Elf64_Ehdr, Elf32_Shdr, Elf64_Shdr, Elf32_Sym, Elf64_Sym
 from soextract.logger import logger
-import struct
 
-def run_tool(path: Path, verbose: bool = False):
-    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+class ELFStructSet(NamedTuple):
+    Ehdr: Type
+    Shdr: Type
+    Sym: Type
 
-    with open(path, "rb") as f:
-        data = f.read()
+ELF32StructSet = ELFStructSet(Ehdr=Elf32_Ehdr, Shdr=Elf32_Shdr, Sym=Elf32_Sym)
+ELF64StructSet = ELFStructSet(Ehdr=Elf64_Ehdr, Shdr=Elf64_Shdr, Sym=Elf64_Sym)
 
+def extract_functions(data: bytes) -> List[str]:
+    
     assert data[16] == ET_DYN, "The provided file is not a shared object (.so) file."
 
     ei_class = data[4]
 
     if ei_class == ELFCLASS32:
-        ehdr = Elf32_Ehdr.from_buffer_copy(data)
+        structs = ELF32StructSet
     elif ei_class == ELFCLASS64:
-        ehdr = Elf64_Ehdr.from_buffer_copy(data)
+        structs = ELF64StructSet
     else:
         raise ValueError("Unsupported ELF class: not 32-bit or 64-bit.")
-    
+
+    ehdr = structs.Ehdr.from_buffer_copy(data)
+
     logger.debug(f"e_shoff={ehdr.e_shoff}, e_shentsize={ehdr.e_shentsize}, e_shnum={ehdr.e_shnum}, e_shstrndx={ehdr.e_shstrndx}")
 
-    shstr_hdr = ehdr.e_shoff + ehdr.e_shstrndx * ehdr.e_shentsize
-    fields = struct.unpack_from(sh_fmt, data, shstr_hdr)
+    assert ehdr.e_shoff != 0, "Section header offset should not be zero. The file has no section header table."
+
+    shstr_hdr_offset = ehdr.e_shoff + ehdr.e_shstrndx * ehdr.e_shentsize
     
-    shstr_off = fields[4]
-    shstr_size = fields[5]
+    shstr_hdr = structs.Shdr.from_buffer_copy(data, shstr_hdr_offset)
+    
+    shstr_off = shstr_hdr.sh_offset
+    shstr_size = shstr_hdr.sh_size
 
     shstr = data[shstr_off : shstr_off + shstr_size]
 
     symbol_tables = []
 
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        sh = struct.unpack_from(sh_fmt, data, off)
-
-        sh_name = sh[0]
-        sh_type = sh[1]
-        sh_off  = sh[4]
-        sh_size = sh[5]
-        sh_link = sh[6]
-        sh_entsize = sh[8]
-
-        end = shstr.find(b"\x00", sh_name)
-        secname = shstr[sh_name:end].decode()
+    for i in range(ehdr.e_shnum):
+        off = ehdr.e_shoff + i * ehdr.e_shentsize
         
-        logger.debug(f"Section {i}: name={secname}, type={sh_type}, off={sh_off}, size={sh_size}, link={sh_link}, entsize={sh_entsize}")
+        sh = structs.Shdr.from_buffer_copy(data, off)
 
-        if sh_type in (SHT_SYMTAB, SHT_DYNSYM):
-            # Use sh_link to find the correct string table section
-            strtab_hdr = e_shoff + sh_link * e_shentsize
-            strtab_sec = struct.unpack_from(sh_fmt, data, strtab_hdr)
+        end = shstr.find(b"\x00", sh.sh_name)
 
-            strtab_off = strtab_sec[4]
-            strtab_size = strtab_sec[5]
+        assert end != -1, f"Failed to find null-terminator for section name at offset {sh.sh_name} in section header string table."
+
+        secname = shstr[sh.sh_name:end].decode()
+        
+        logger.debug(f"Section {i}: name={secname}, type={sh.sh_type}, off={sh.sh_offset}, size={sh.sh_size}, link={sh.sh_link}, entsize={sh.sh_entsize}")
+
+        if sh.sh_type in (SHT_SYMTAB, SHT_DYNSYM):
+            strtab_hdr = ehdr.e_shoff + sh.sh_link * ehdr.e_shentsize
+            
+            strtab_sec = structs.Shdr.from_buffer_copy(data, strtab_hdr)
+
+            strtab_off = strtab_sec.sh_offset
+            strtab_size = strtab_sec.sh_size
             strtab = data[strtab_off : strtab_off + strtab_size]
 
-            symbol_tables.append((sh_off, sh_size, sh_entsize, strtab))
+            symbol_tables.append((sh.sh_offset, sh.sh_size, sh.sh_entsize, strtab))
 
-    if not symbol_tables:
-        raise RuntimeError("No symbol tables found")
+    assert symbol_tables, "No symbol table sections found in the .so file."
 
-    # === Parse symbols ===
-    funcs = []
+    funcs : Set[str] = set()
 
     for sym_off, sym_size, ent_size, strtab in symbol_tables:
         for pos in range(sym_off, sym_off + sym_size, ent_size):
 
-            if ei_class == ELFCLASS64:
-                st_name, st_info = struct.unpack_from("<IB", data, pos)
-            elif ei_class == ELFCLASS32:
-                st_name = struct.unpack_from("<I", data, pos)[0]
-                st_info = struct.unpack_from("<B", data, pos + 12)[0]
-
-            st_type = st_info & 0xF
-
-            if st_type == STT_FUNC and st_name != 0:
-                end = strtab.find(b"\x00", st_name)
+            sym = structs.Sym.from_buffer_copy(data, pos)
+            st_type = sym.st_info & 0xF
+            st_bind = sym.st_info >> 4
+            
+            if st_type == STT_FUNC and sym.st_name != 0 and sym.st_shndx != SHN_UNDEF and st_bind != STB_LOCAL:
+                end = strtab.find(b"\x00", sym.st_name)
+                
                 if end != -1:
-                    funcs.append(strtab[st_name:end].decode())
+                    funcs.add(strtab[sym.st_name:end].decode())
+                else:
+                    logger.warning(f"Failed to find null-terminator for symbol name at offset {sym.st_name} in string table.")
 
-    print(funcs)
-    return funcs
+    return list(funcs)

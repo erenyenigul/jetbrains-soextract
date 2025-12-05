@@ -1,6 +1,8 @@
 from argparse import ArgumentParser
+import logging
 from pathlib import Path
-from soextract.tool import run_tool
+from soextract.tool import extract_functions
+from soextract.logger import logger
 
 def cli():
     parser = ArgumentParser(description="JetBrains Internship Project .so File Function Extractor")
@@ -20,7 +22,14 @@ def cli():
 
     args = parser.parse_args()
 
-    run_tool(Path(args.input), args.verbose)
+    logger.setLevel(logging.DEBUG if args.verbose else logging.INFO)
+
+    with open(args.input, "rb") as f:
+        data = f.read()
+
+    funcs = extract_functions(data)
+
+    logger.info(f"Extracted {len(funcs)} functions:\n- {'\n- '.join(funcs)}")
 
 if __name__ == "__main__":
     cli()
