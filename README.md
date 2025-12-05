@@ -16,15 +16,8 @@ Arguments:
 
 To run the tests, use the following command:
 
-```pytest
+```
+pytest
 ```
 
 The tests compare the output of `readelf` with the output of this tool to ensure accuracy. You must have `readelf` installed on your system for the tests to work.
-
-## Other
-
-To install dependencies, run:
-
-```poetry install
-```
-
